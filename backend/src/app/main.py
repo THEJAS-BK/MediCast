@@ -22,6 +22,6 @@ app.include_router(logs.router)
 app.include_router(transfers.router)
 
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 def read_root():
     return {"Hello": "World"}
