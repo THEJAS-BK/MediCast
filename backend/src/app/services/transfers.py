@@ -82,7 +82,13 @@ def _compute_supplier_surplus(
     *,
     lock_medicine: bool,
 ) -> tuple[dict, int]:
-    """Return (medicine_row, available_surplus) for a single supplier medicine."""
+    """Return (medicine_row, available_to_transfer) for a single supplier medicine.
+
+    Availability is based on on-hand stock minus quantity already reserved by
+    accepted (not-yet-dispatched) transfers. We intentionally do NOT subtract
+    the 30-day plan requirement so hospitals can choose to share stock at their
+    discretion.
+    """
     lock = " for update" if lock_medicine else ""
     med_row = connection.execute(
         f"""
@@ -96,14 +102,6 @@ def _compute_supplier_surplus(
     if med_row is None or int(med_row["hospital_id"]) != supplier_hospital_id or not med_row["is_active"]:
         raise TransferNotFound("Supplier medicine not found")
 
-    plan = _hospital_30d_plan(connection, supplier_hospital_id)
-    plan_entry = next(
-        (item for item in plan["medicines"] if item["medicine"] == med_row["name"]),
-        None,
-    )
-    if plan_entry is None or plan_entry["required"] is None:
-        return dict(med_row), 0
-
     reserved_row = connection.execute(
         """
         select coalesce(sum(quantity), 0) as reserved
@@ -115,8 +113,7 @@ def _compute_supplier_surplus(
     ).fetchone()
     reserved = int(reserved_row["reserved"]) if reserved_row else 0
     on_hand = int(med_row["quantity"] or 0)
-    required = int(plan_entry["required"])
-    available = max(0, on_hand - required - reserved)
+    available = max(0, on_hand - reserved)
     return dict(med_row), available
 
 
@@ -124,15 +121,19 @@ def list_available_surplus(
     connection: Connection[DictRow],
     hospital_id: int,
 ) -> list[dict]:
-    """Return matching spare stock at other hospitals for this hospital's 30-day shortfalls."""
+    """Return medicines at other hospitals that this hospital can request.
+
+    Matches medicines by normalized name+unit. Any medicine with on-hand stock
+    not already reserved by an accepted transfer is requestable. The requester's
+    30-day shortfall (if any) is included as informational context only and does
+    not gate availability.
+    """
     requester_plan = _hospital_30d_plan(connection, hospital_id)
     shortfall_by_name = {
         item["medicine"]: int(item["gap"])
         for item in requester_plan["medicines"]
         if (item["gap"] or 0) > 0
     }
-    if not shortfall_by_name:
-        return []
 
     req_med_rows = connection.execute(
         """
@@ -144,20 +145,21 @@ def list_available_surplus(
         (hospital_id,),
     ).fetchall()
 
-    needed_by_key: dict[tuple[str, str], dict] = {}
+    req_by_key: dict[tuple[str, str], dict] = {}
     for row in req_med_rows:
-        shortfall = shortfall_by_name.get(row["name"])
-        if not shortfall:
-            continue
         key = medicine_match_key(row["name"], row["unit"])
-        needed_by_key[key] = {
-            "medicine_id": int(row["id"]),
-            "medicine": row["name"],
-            "unit": row["unit"] or "units",
-            "shortfall": shortfall,
-        }
+        # Prefer the row whose name matches a shortfall entry; otherwise keep first.
+        current = req_by_key.get(key)
+        shortfall = shortfall_by_name.get(row["name"], 0)
+        if current is None or shortfall > current["shortfall"]:
+            req_by_key[key] = {
+                "medicine_id": int(row["id"]),
+                "medicine": row["name"],
+                "unit": row["unit"] or "units",
+                "shortfall": shortfall,
+            }
 
-    if not needed_by_key:
+    if not req_by_key:
         return []
 
     candidate_rows = connection.execute(
@@ -184,7 +186,7 @@ def list_available_surplus(
     candidates_by_hospital: dict[int, list[dict]] = {}
     for row in candidate_rows:
         key = medicine_match_key(row["medicine_name"], row["medicine_unit"])
-        if key not in needed_by_key:
+        if key not in req_by_key:
             continue
         candidates_by_hospital.setdefault(int(row["hospital_id"]), []).append(
             {**dict(row), "match_key": key}
@@ -209,24 +211,13 @@ def list_available_surplus(
 
     offers: list[dict] = []
     for supplier_id, med_list in candidates_by_hospital.items():
-        supplier_plan = _hospital_30d_plan(connection, supplier_id)
-        required_by_name = {
-            item["medicine"]: item["required"]
-            for item in supplier_plan["medicines"]
-        }
         for candidate in med_list:
-            required = required_by_name.get(candidate["medicine_name"])
-            if required is None:
-                continue
             reserved = reserved_by_med.get(int(candidate["medicine_id"]), 0)
-            available = max(
-                0,
-                int(candidate["quantity"]) - int(required) - reserved,
-            )
+            available = max(0, int(candidate["quantity"]) - reserved)
             if available <= 0:
                 continue
 
-            req_need = needed_by_key[candidate["match_key"]]
+            req = req_by_key[candidate["match_key"]]
             offers.append(
                 {
                     "supplier_hospital_id": supplier_id,
@@ -236,14 +227,22 @@ def list_available_surplus(
                     "supplier_medicine_id": int(candidate["medicine_id"]),
                     "supplier_medicine": candidate["medicine_name"],
                     "supplier_unit": candidate["medicine_unit"] or "units",
-                    "requester_medicine_id": req_need["medicine_id"],
-                    "requester_medicine": req_need["medicine"],
-                    "requester_unit": req_need["unit"],
-                    "requester_shortfall": req_need["shortfall"],
+                    "requester_medicine_id": req["medicine_id"],
+                    "requester_medicine": req["medicine"],
+                    "requester_unit": req["unit"],
+                    "requester_shortfall": req["shortfall"],
                     "available_surplus": available,
                 }
             )
 
+    # Show items with a shortfall first, then by available quantity desc.
+    offers.sort(
+        key=lambda o: (
+            0 if o["requester_shortfall"] > 0 else 1,
+            -o["available_surplus"],
+            o["supplier_medicine"].lower(),
+        )
+    )
     return offers
 
 
@@ -364,30 +363,26 @@ def create_transfer(
     if not to_med["is_active"]:
         raise InvalidTransferTransition("Cannot request stock for a retired medicine")
 
-    from_med, available = _compute_supplier_surplus(
-        connection,
-        from_hospital_id,
-        from_medicine_id,
-        lock_medicine=True,
-    )
+    from_med = connection.execute(
+        """
+        select id, hospital_id, name, unit, quantity, is_active
+        from medicines
+        where id = %s
+        for update
+        """,
+        (from_medicine_id,),
+    ).fetchone()
+    if (
+        from_med is None
+        or int(from_med["hospital_id"]) != from_hospital_id
+        or not from_med["is_active"]
+    ):
+        raise TransferNotFound("Supplier medicine not found")
 
     if medicine_match_key(from_med["name"], from_med["unit"]) != medicine_match_key(
         to_med["name"], to_med["unit"]
     ):
         raise MedicineMismatch("Selected medicines do not match on name and unit")
-
-    requester_plan = _hospital_30d_plan(connection, requester_hospital_id)
-    req_entry = next(
-        (item for item in requester_plan["medicines"] if item["medicine"] == to_med["name"]),
-        None,
-    )
-    if req_entry is None or (req_entry["gap"] or 0) <= 0:
-        raise NoShortfallForMedicine("Your hospital has no 30-day shortfall for this medicine")
-
-    if quantity > available:
-        raise InsufficientSurplus(
-            f"Requested quantity ({quantity}) exceeds available surplus ({available})"
-        )
 
     inserted = connection.execute(
         """
@@ -449,16 +444,13 @@ def accept_transfer(
             f"Cannot accept a transfer in '{transfer['status']}' status"
         )
 
-    _med_row, available = _compute_supplier_surplus(
+    # Lock the supplier medicine row to keep the transfer lifecycle consistent.
+    _med_row, _available = _compute_supplier_surplus(
         connection,
         hospital_id,
         int(transfer["from_medicine_id"]),
         lock_medicine=True,
     )
-    if int(transfer["quantity"]) > available:
-        raise InsufficientSurplus(
-            f"Requested quantity ({transfer['quantity']}) exceeds available surplus ({available})"
-        )
 
     connection.execute(
         """

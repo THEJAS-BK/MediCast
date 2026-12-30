@@ -120,7 +120,10 @@ function TransfersPage() {
   }, [])
 
   function openRequestModal(offer: SurplusOffer) {
-    const suggested = Math.min(offer.requester_shortfall, offer.available_surplus)
+    const suggested =
+      offer.requester_shortfall > 0
+        ? Math.min(offer.requester_shortfall, offer.available_surplus)
+        : Math.min(1, offer.available_surplus)
     setSelectedOffer(offer)
     setRequestQty(String(Math.max(1, suggested)))
     setRequestError('')
@@ -129,10 +132,10 @@ function TransfersPage() {
 
   function setSuggestedQuantity() {
     if (!selectedOffer) return
-    const suggested = Math.min(
-      selectedOffer.requester_shortfall,
-      selectedOffer.available_surplus,
-    )
+    const suggested =
+      selectedOffer.requester_shortfall > 0
+        ? Math.min(selectedOffer.requester_shortfall, selectedOffer.available_surplus)
+        : 1
     setRequestQty(String(Math.max(1, suggested)))
     setRequestError('')
   }
@@ -159,12 +162,7 @@ function TransfersPage() {
       setRequestError('Enter a positive whole number.')
       return
     }
-    if (amount > selectedOffer.available_surplus) {
-      setRequestError(
-        `Cannot exceed available surplus (${formatNumber(selectedOffer.available_surplus)} ${selectedOffer.supplier_unit}).`,
-      )
-      return
-    }
+    // Allow any requested amount. Dispatch will be limited by actual on-hand stock.
 
     setRequestError('')
     setIsSubmittingRequest(true)
@@ -268,9 +266,9 @@ function TransfersPage() {
 
       <div className="grid gap-4 sm:grid-cols-3">
         <SummaryMetric
-          label="Matching spare stock"
+          label="Available from others"
           value={isLoading ? '—' : formatNumber(offers.length)}
-          note="Offers for your 30-day shortfalls"
+          note="Medicines you can request"
         />
         <SummaryMetric
           label="Incoming action needed"
@@ -285,12 +283,12 @@ function TransfersPage() {
       </div>
 
       <Panel
-        title="Available spare stock"
-        description="Other hospitals' available surplus above their 30-day plan and accepted transfers, matched by exact medicine name and unit. The request form pre-fills your shortfall, but you can request more or less (up to the available surplus)."
+        title="Available medicines at other hospitals"
+        description="Medicines stocked at other hospitals, matched by name and unit. You can request any amount up to what's currently available (stock not already reserved for an accepted transfer)."
         actions={
           <SearchInput
             id="surplus-search"
-            label="Search spare stock"
+            label="Search available medicines"
             placeholder="Search medicine or hospital…"
             value={offerQuery}
             onChange={setOfferQuery}
@@ -311,11 +309,11 @@ function TransfersPage() {
           <div className="p-6">
             <div className="rounded-xl border border-dashed border-line bg-paper/70 px-5 py-8 text-center">
               <p className="text-sm font-semibold text-ink">
-                No matching spare stock available right now
+                No medicines available to request right now
               </p>
               <p className="mt-1 text-xs text-muted">
-                Offers appear when your hospital has a 30-day shortfall and another
-                hospital holds surplus stock of the same medicine and unit.
+                Medicines appear here when other hospitals have stock of a medicine
+                (same name and unit) that your hospital also tracks.
               </p>
             </div>
           </div>
@@ -345,10 +343,10 @@ function TransfersPage() {
               </thead>
               <tbody>
                 {visibleOffers.map((offer) => {
-                  const suggested = Math.min(
-                    offer.requester_shortfall,
-                    offer.available_surplus,
-                  )
+                  const hasShortfall = offer.requester_shortfall > 0
+                  const suggested = hasShortfall
+                    ? Math.min(offer.requester_shortfall, offer.available_surplus)
+                    : 1
                   return (
                     <tr
                       key={`${offer.supplier_hospital_id}-${offer.supplier_medicine_id}-${offer.requester_medicine_id}`}
@@ -370,10 +368,16 @@ function TransfersPage() {
                         </p>
                       </td>
                       <td className="tabular-data text-right text-sm font-medium text-warn-ink">
-                        {formatNumber(offer.requester_shortfall)}{' '}
-                        <span className="text-xs font-normal text-muted">
-                          {offer.requester_unit}
-                        </span>
+                        {hasShortfall ? (
+                          <>
+                            {formatNumber(offer.requester_shortfall)}{' '}
+                            <span className="text-xs font-normal text-muted">
+                              {offer.requester_unit}
+                            </span>
+                          </>
+                        ) : (
+                          <span className="font-normal text-muted">None</span>
+                        )}
                       </td>
                       <td className="text-right">
                         <p className="tabular-data text-sm font-semibold text-signal-ok">
@@ -383,8 +387,9 @@ function TransfersPage() {
                           </span>
                         </p>
                         <p className="mt-0.5 text-[11px] text-muted">
-                          Suggested: {formatNumber(Math.max(1, suggested))}{' '}
-                          {offer.supplier_unit}
+                          {hasShortfall
+                            ? `Suggested: ${formatNumber(Math.max(1, suggested))} ${offer.supplier_unit}`
+                            : 'Request any amount'}
                         </p>
                       </td>
                       <td className="text-right">
@@ -601,7 +606,7 @@ function TransfersPage() {
         <Panel
           titleId="transfer-request-title"
           title="Confirm transfer request"
-          description="The quantity is pre-filled to your 30-day shortfall. You can request more or less, up to the supplier's available surplus."
+          description="Choose how much to request. You can request any amount up to the supplier's currently available stock."
           actions={
             <IconButton
               label="Close transfer request dialog"
@@ -638,12 +643,13 @@ function TransfersPage() {
                 <div>
                   <dt className="record-label">Your 30-day shortfall</dt>
                   <dd className="tabular-data mt-1 text-sm font-semibold text-warn-ink">
-                    {formatNumber(selectedOffer.requester_shortfall)}{' '}
-                    {selectedOffer.requester_unit}
+                    {selectedOffer.requester_shortfall > 0
+                      ? `${formatNumber(selectedOffer.requester_shortfall)} ${selectedOffer.requester_unit}`
+                      : 'None'}
                   </dd>
                 </div>
                 <div>
-                  <dt className="record-label">Available surplus</dt>
+                  <dt className="record-label">Available to request</dt>
                   <dd className="tabular-data mt-1 text-sm font-semibold text-signal-ok">
                     {formatNumber(selectedOffer.available_surplus)}{' '}
                     {selectedOffer.supplier_unit}
@@ -658,16 +664,20 @@ function TransfersPage() {
                     {formatNumber(
                       Math.max(
                         1,
-                        Math.min(
-                          selectedOffer.requester_shortfall,
-                          selectedOffer.available_surplus,
-                        ),
+                        selectedOffer.requester_shortfall > 0
+                          ? Math.min(
+                              selectedOffer.requester_shortfall,
+                              selectedOffer.available_surplus,
+                            )
+                          : 1,
                       ),
                     )}{' '}
                     {selectedOffer.supplier_unit}
                   </dd>
                   <dd className="mt-0.5 text-xs text-muted">
-                    Based on your shortfall
+                    {selectedOffer.requester_shortfall > 0
+                      ? 'Based on your shortfall'
+                      : 'Pick any amount you need'}
                   </dd>
                 </div>
               </dl>
@@ -675,7 +685,7 @@ function TransfersPage() {
               <Field
                 label={`Quantity to request (${selectedOffer.supplier_unit})`}
                 htmlFor="transfer-quantity"
-                hint={`Pre-filled to your shortfall. You may request up to ${formatNumber(selectedOffer.available_surplus)} ${selectedOffer.supplier_unit} (available surplus).`}
+                hint={`Enter any amount up to ${formatNumber(selectedOffer.available_surplus)} ${selectedOffer.supplier_unit}.`}
                 error={requestError}
                 errorId="transfer-quantity-error"
               >
@@ -684,7 +694,6 @@ function TransfersPage() {
                     id="transfer-quantity"
                     type="number"
                     min={1}
-                    max={selectedOffer.available_surplus}
                     step={1}
                     inputMode="numeric"
                     value={requestQty}
@@ -704,7 +713,7 @@ function TransfersPage() {
                       disabled={isSubmittingRequest}
                       className="px-3 py-1.5 text-xs"
                     >
-                      Use shortfall
+                      {selectedOffer.requester_shortfall > 0 ? 'Use shortfall' : 'Use 1'}
                     </Button>
                     <Button
                       type="button"
@@ -720,6 +729,13 @@ function TransfersPage() {
                     const amount = Number(requestQty)
                     if (!POSITIVE_WHOLE_NUMBER.test(requestQty.trim()) || amount <= 0) {
                       return null
+                    }
+                    if (selectedOffer.requester_shortfall <= 0) {
+                      return (
+                        <p className="text-xs text-muted">
+                          Requesting {formatNumber(amount)} {selectedOffer.supplier_unit}.
+                        </p>
+                      )
                     }
                     const diff = amount - selectedOffer.requester_shortfall
                     if (diff === 0) {
